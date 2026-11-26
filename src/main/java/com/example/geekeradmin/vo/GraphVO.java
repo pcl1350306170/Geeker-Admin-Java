@@ -30,6 +30,8 @@ public class GraphVO {
         private String sub;
         /** 辈分（仅成员节点，如 G1/G2/G3/G4） */
         private String generation;
+        /** 性别（仅成员节点，M/F，用于节点着色：女性暖色、男性冷色） */
+        private String gender;
     }
 
     @Data

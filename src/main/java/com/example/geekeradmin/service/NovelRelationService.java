@@ -205,6 +205,7 @@ public class NovelRelationService {
             node.setIsHead(m.getIsHead());
             node.setSub(m.getTitle());
             node.setGeneration(m.getGeneration());
+            node.setGender(m.getGender());
             vo.getNodes().add(node);
         }
         for (NovelRelation r : innerRelations) {

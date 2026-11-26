@@ -6,7 +6,7 @@ server:
   port: ${SERVER_PORT:8881}
 spring:
   datasource:
-    url: ${DB_URL:jdbc:mysql://127.0.0.1:3307/geeker_admin?useUnicode=true&characterEncoding=utf8&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai}
+    url: ${DB_URL:jdbc:mysql://127.0.0.1:3306/geeker_admin?useUnicode=true&characterEncoding=utf8&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai}
     username: ${DB_USERNAME:dev_user}
     # 无默认值：未注入 DB_PASSWORD 时启动直接失败，避免误用弱口令
     password: ${DB_PASSWORD}
