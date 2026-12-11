@@ -19,6 +19,7 @@ import com.example.geekeradmin.mapper.NovelFamilyMemberMapper;
 import com.example.geekeradmin.mapper.NovelMapper;
 import com.example.geekeradmin.mapper.NovelRelationMapper;
 import com.example.geekeradmin.vo.MemberDetailVO;
+import com.example.geekeradmin.vo.MemberExportVO;
 import com.example.geekeradmin.vo.MemberImportResultVO;
 import com.example.geekeradmin.vo.MemberListVO;
 import com.fasterxml.jackson.core.type.TypeReference;
@@ -69,30 +70,7 @@ public class NovelFamilyMemberService {
      * 分页查询成员（含所属家族名）
      */
     public IPage<MemberListVO> getMemberPage(MemberQueryDTO query) {
-        LambdaQueryWrapper<NovelFamilyMember> wrapper = new LambdaQueryWrapper<>();
-        wrapper.eq(NovelFamilyMember::getDeleted, 0);
-        if (StringUtils.hasText(query.getKeyword())) {
-            String kw = query.getKeyword().trim();
-            wrapper.and(w -> w.like(NovelFamilyMember::getName, kw)
-                    .or().like(NovelFamilyMember::getAlias, kw)
-                    .or().like(NovelFamilyMember::getTitle, kw));
-        }
-        if (query.getFamilyId() != null) {
-            wrapper.eq(NovelFamilyMember::getFamilyId, query.getFamilyId());
-        }
-        if (query.getNovelId() != null) {
-            wrapper.eq(NovelFamilyMember::getNovelId, query.getNovelId());
-        }
-        if (StringUtils.hasText(query.getGeneration())) {
-            wrapper.eq(NovelFamilyMember::getGeneration, query.getGeneration());
-        }
-        if (StringUtils.hasText(query.getRoleType())) {
-            wrapper.eq(NovelFamilyMember::getRoleType, query.getRoleType());
-        }
-        if (query.getIsCore() != null) {
-            wrapper.eq(NovelFamilyMember::getIsCore, query.getIsCore());
-        }
-        wrapper.orderByAsc(NovelFamilyMember::getSort).orderByDesc(NovelFamilyMember::getUpdatedAt);
+        LambdaQueryWrapper<NovelFamilyMember> wrapper = buildMemberQueryWrapper(query);
 
         IPage<NovelFamilyMember> page = memberMapper.selectPage(
                 new Page<>(query.getPageNum(), query.getPageSize()), wrapper);
@@ -127,6 +105,40 @@ public class NovelFamilyMemberService {
             return vo;
         }).collect(Collectors.toList()));
         return voPage;
+    }
+
+    /**
+     * 按筛选条件导出成员（字段与导入项一致，导出后可直接修改再导入回写）
+     */
+    public MemberExportVO exportMembers(MemberQueryDTO query) {
+        LambdaQueryWrapper<NovelFamilyMember> wrapper = buildMemberQueryWrapper(query);
+        long total = memberMapper.selectCount(wrapper);
+        if (total > MAX_IMPORT_SIZE) {
+            throw new BusinessException("当前筛选结果共 " + total + " 条，超过单次导入上限 "
+                    + MAX_IMPORT_SIZE + " 条，请缩小筛选范围后再导出");
+        }
+        List<NovelFamilyMember> members = memberMapper.selectList(wrapper);
+        MemberExportVO vo = new MemberExportVO();
+        for (NovelFamilyMember m : members) {
+            MemberExportVO.Item item = new MemberExportVO.Item();
+            item.setId(m.getId());
+            item.setFamilyId(m.getFamilyId());
+            item.setName(m.getName());
+            item.setAlias(m.getAlias());
+            item.setGender(m.getGender());
+            item.setGeneration(m.getGeneration());
+            item.setTitle(m.getTitle());
+            item.setRoleType(m.getRoleType());
+            item.setAge(m.getAge());
+            item.setPersonality(parsePersonality(m.getPersonality()));
+            item.setAppearance(m.getAppearance());
+            item.setBio(m.getBio());
+            item.setIsHead(m.getIsHead());
+            item.setIsCore(m.getIsCore());
+            item.setSort(m.getSort());
+            vo.getMembers().add(item);
+        }
+        return vo;
     }
 
     /**
@@ -177,7 +189,8 @@ public class NovelFamilyMemberService {
 
     /**
      * 批量导入成员：先全量校验，任一校验不通过则整批不写库（事务内）。
-     * 校验通过后按数组顺序写入，未指定 sort 时自动接当前家族最大排序递增。
+     * 带 id（或家族内同名）的数据视为已有人物，执行更新且只覆盖 JSON 中出现的字段；
+     * 其余数据按新增处理，未指定 sort 时自动接当前家族最大排序递增。
      */
     @Transactional(rollbackFor = Exception.class)
     public MemberImportResultVO importMembers(MemberImportDTO dto) {
@@ -206,10 +219,12 @@ public class NovelFamilyMemberService {
 
         Map<Long, NovelFamily> familyCache = new HashMap<>();
         familyCache.put(baseFamily.getId(), baseFamily);
-        Map<Long, Set<String>> existingNameCache = new HashMap<>();
+        Map<Long, Map<String, NovelFamilyMember>> existingMemberCache = new HashMap<>();
         Map<Long, Set<String>> batchNameCache = new HashMap<>();
         Map<Long, Integer> nextSortCache = new HashMap<>();
-        List<NovelFamilyMember> pending = new ArrayList<>();
+        Set<Long> touchedIds = new HashSet<>();
+        List<NovelFamilyMember> pendingInserts = new ArrayList<>();
+        List<NovelFamilyMember> pendingUpdates = new ArrayList<>();
 
         for (int i = 0; i < items.size(); i++) {
             int no = i + 1;
@@ -218,10 +233,27 @@ public class NovelFamilyMemberService {
                 result.getErrors().add(new MemberImportResultVO.ErrorItem(no, "", "数据项为空"));
                 continue;
             }
-
-            Long familyId = item.getFamilyId() != null ? item.getFamilyId() : baseFamily.getId();
-            NovelFamily family = loadFamilyForImport(familyId, familyCache);
             String itemName = item.getName() == null ? "" : item.getName().trim();
+
+            // 识别已有人物：优先按 id 精确匹配（导出文件回写场景）
+            NovelFamilyMember target = null;
+            if (item.getId() != null) {
+                target = memberMapper.selectById(item.getId());
+                if (target == null || (target.getDeleted() != null && target.getDeleted() == 1)) {
+                    result.getErrors().add(new MemberImportResultVO.ErrorItem(no, itemName,
+                            "成员不存在或已被删除（id=" + item.getId() + "）"));
+                    continue;
+                }
+                if (item.getFamilyId() != null && !Objects.equals(item.getFamilyId(), target.getFamilyId())) {
+                    result.getErrors().add(new MemberImportResultVO.ErrorItem(no, itemName,
+                            "家族与成员当前所属家族不一致，导入不支持移动成员"));
+                    continue;
+                }
+            }
+
+            Long familyId = target != null ? target.getFamilyId()
+                    : (item.getFamilyId() != null ? item.getFamilyId() : baseFamily.getId());
+            NovelFamily family = loadFamilyForImport(familyId, familyCache);
             if (family == null) {
                 result.getErrors().add(new MemberImportResultVO.ErrorItem(no, itemName, "家族不存在或已被删除"));
                 continue;
@@ -229,6 +261,18 @@ public class NovelFamilyMemberService {
             if (!Objects.equals(family.getNovelId(), baseFamily.getNovelId())) {
                 result.getErrors().add(new MemberImportResultVO.ErrorItem(no, itemName,
                         "不能跨小说导入，成员所属家族须与所选家族同属一部小说"));
+                continue;
+            }
+
+            Map<String, NovelFamilyMember> existingMembers =
+                    existingMemberCache.computeIfAbsent(familyId, this::loadExistingMemberMap);
+            // 姓名兜底：未给 id 时，家族内同名成员视为已有人物
+            if (target == null && item.getId() == null && StringUtils.hasText(itemName)) {
+                target = existingMembers.get(itemName);
+            }
+            if (target != null && !touchedIds.add(target.getId())) {
+                result.getErrors().add(new MemberImportResultVO.ErrorItem(no, itemName,
+                        "本批数据中重复引用同一成员（id=" + target.getId() + "）"));
                 continue;
             }
 
@@ -270,14 +314,17 @@ public class NovelFamilyMemberService {
             }
 
             List<String> personality = parsePersonalityInput(item.getPersonality());
-            String personalityJson = serializePersonality(personality);
-            if (personalityJson != null && personalityJson.length() > 500) {
-                itemErrors.add("性格标签总长度超出限制（最多 500 字符）");
+            if (item.getPersonality() != null) {
+                String personalityJson = serializePersonality(personality);
+                if (personalityJson != null && personalityJson.length() > 500) {
+                    itemErrors.add("性格标签总长度超出限制（最多 500 字符）");
+                }
             }
 
+            // 重名校验：排除自身（更新自己时不算冲突）
             if (StringUtils.hasText(itemName)) {
-                Set<String> existingNames = existingNameCache.computeIfAbsent(familyId, this::loadExistingNames);
-                if (existingNames.contains(itemName)) {
+                NovelFamilyMember conflict = existingMembers.get(itemName);
+                if (conflict != null && (target == null || !Objects.equals(conflict.getId(), target.getId()))) {
                     itemErrors.add("该家族已存在同名成员「" + itemName + "」");
                 } else {
                     Set<String> batchNames = batchNameCache.computeIfAbsent(familyId, k -> new HashSet<>());
@@ -292,34 +339,48 @@ public class NovelFamilyMemberService {
                 continue;
             }
 
-            Integer autoSort = nextSortCache.computeIfAbsent(familyId, this::loadNextSort);
-            int finalSort = sort != null ? sort : autoSort;
-            nextSortCache.put(familyId, Math.max(autoSort, finalSort + 1));
+            if (target != null) {
+                // 更新：只覆盖 JSON 中出现的字段
+                String oldName = target.getName() == null ? "" : target.getName().trim();
+                applyImportPatch(target, item, itemName, roleType, gender, age, isHead, isCore, sort, personality);
+                target.setUpdatedBy(getCurrentUsername());
+                target.setUpdatedAt(LocalDateTime.now());
+                pendingUpdates.add(target);
+                if (!Objects.equals(oldName, itemName)) {
+                    existingMembers.remove(oldName);
+                    existingMembers.put(itemName, target);
+                }
+            } else {
+                Integer autoSort = nextSortCache.computeIfAbsent(familyId, this::loadNextSort);
+                int finalSort = sort != null ? sort : autoSort;
+                nextSortCache.put(familyId, Math.max(autoSort, finalSort + 1));
 
-            MemberSaveDTO saveDTO = new MemberSaveDTO();
-            saveDTO.setFamilyId(familyId);
-            saveDTO.setName(itemName);
-            saveDTO.setAlias(item.getAlias());
-            saveDTO.setGender(gender);
-            saveDTO.setGeneration(item.getGeneration());
-            saveDTO.setTitle(item.getTitle());
-            saveDTO.setRoleType(roleType);
-            saveDTO.setAge(age);
-            saveDTO.setPersonality(personality);
-            saveDTO.setAppearance(item.getAppearance());
-            saveDTO.setBio(item.getBio());
-            saveDTO.setIsHead(isHead);
-            saveDTO.setIsCore(isCore);
-            saveDTO.setSort(finalSort);
+                MemberSaveDTO saveDTO = new MemberSaveDTO();
+                saveDTO.setFamilyId(familyId);
+                saveDTO.setName(itemName);
+                saveDTO.setAlias(item.getAlias());
+                saveDTO.setGender(gender);
+                saveDTO.setGeneration(item.getGeneration());
+                saveDTO.setTitle(item.getTitle());
+                saveDTO.setRoleType(roleType);
+                saveDTO.setAge(age);
+                saveDTO.setPersonality(personality);
+                saveDTO.setAppearance(item.getAppearance());
+                saveDTO.setBio(item.getBio());
+                saveDTO.setIsHead(isHead);
+                saveDTO.setIsCore(isCore);
+                saveDTO.setSort(finalSort);
 
-            NovelFamilyMember member = new NovelFamilyMember();
-            applySaveDTO(member, saveDTO, family);
-            member.setDeleted(0);
-            member.setCreatedBy(getCurrentUsername());
-            member.setCreatedAt(LocalDateTime.now());
-            member.setUpdatedBy(member.getCreatedBy());
-            member.setUpdatedAt(member.getCreatedAt());
-            pending.add(member);
+                NovelFamilyMember member = new NovelFamilyMember();
+                applySaveDTO(member, saveDTO, family);
+                member.setDeleted(0);
+                member.setCreatedBy(getCurrentUsername());
+                member.setCreatedAt(LocalDateTime.now());
+                member.setUpdatedBy(member.getCreatedBy());
+                member.setUpdatedAt(member.getCreatedAt());
+                pendingInserts.add(member);
+                existingMembers.put(itemName, member);
+            }
         }
 
         if (!result.getErrors().isEmpty()) {
@@ -328,12 +389,17 @@ public class NovelFamilyMemberService {
             return result;
         }
 
-        for (NovelFamilyMember member : pending) {
+        for (NovelFamilyMember member : pendingInserts) {
             memberMapper.insert(member);
             result.getIds().add(member.getId());
         }
+        for (NovelFamilyMember member : pendingUpdates) {
+            memberMapper.updateById(member);
+        }
         result.setOk(true);
-        result.setSuccessCount(pending.size());
+        result.setCreatedCount(pendingInserts.size());
+        result.setUpdatedCount(pendingUpdates.size());
+        result.setSuccessCount(pendingInserts.size() + pendingUpdates.size());
         return result;
     }
 
@@ -392,17 +458,95 @@ public class NovelFamilyMemberService {
     }
 
     /**
-     * 查询家族内未删除成员姓名集合（用于重名校验）
+     * 成员筛选条件（列表分页与导出共用）
      */
-    private Set<String> loadExistingNames(Long familyId) {
+    private LambdaQueryWrapper<NovelFamilyMember> buildMemberQueryWrapper(MemberQueryDTO query) {
+        LambdaQueryWrapper<NovelFamilyMember> wrapper = new LambdaQueryWrapper<>();
+        wrapper.eq(NovelFamilyMember::getDeleted, 0);
+        if (StringUtils.hasText(query.getKeyword())) {
+            String kw = query.getKeyword().trim();
+            wrapper.and(w -> w.like(NovelFamilyMember::getName, kw)
+                    .or().like(NovelFamilyMember::getAlias, kw)
+                    .or().like(NovelFamilyMember::getTitle, kw));
+        }
+        if (query.getFamilyId() != null) {
+            wrapper.eq(NovelFamilyMember::getFamilyId, query.getFamilyId());
+        }
+        if (query.getNovelId() != null) {
+            wrapper.eq(NovelFamilyMember::getNovelId, query.getNovelId());
+        }
+        if (StringUtils.hasText(query.getGeneration())) {
+            wrapper.eq(NovelFamilyMember::getGeneration, query.getGeneration());
+        }
+        if (StringUtils.hasText(query.getRoleType())) {
+            wrapper.eq(NovelFamilyMember::getRoleType, query.getRoleType());
+        }
+        if (query.getIsCore() != null) {
+            wrapper.eq(NovelFamilyMember::getIsCore, query.getIsCore());
+        }
+        wrapper.orderByAsc(NovelFamilyMember::getSort).orderByDesc(NovelFamilyMember::getUpdatedAt);
+        return wrapper;
+    }
+
+    /**
+     * 查询家族内未删除成员（按姓名索引，用于识别已有人物与重名校验）
+     */
+    private Map<String, NovelFamilyMember> loadExistingMemberMap(Long familyId) {
         LambdaQueryWrapper<NovelFamilyMember> wrapper = new LambdaQueryWrapper<>();
         wrapper.eq(NovelFamilyMember::getFamilyId, familyId)
                 .eq(NovelFamilyMember::getDeleted, 0);
-        return memberMapper.selectList(wrapper).stream()
-                .map(NovelFamilyMember::getName)
-                .filter(StringUtils::hasText)
-                .map(String::trim)
-                .collect(Collectors.toSet());
+        Map<String, NovelFamilyMember> map = new HashMap<>();
+        for (NovelFamilyMember m : memberMapper.selectList(wrapper)) {
+            if (StringUtils.hasText(m.getName())) {
+                map.put(m.getName().trim(), m);
+            }
+        }
+        return map;
+    }
+
+    /**
+     * 导入更新：只覆盖 JSON 中出现的字段，未出现的字段保持原值
+     */
+    private void applyImportPatch(NovelFamilyMember member, MemberImportItemDTO item, String itemName,
+                                  String roleType, String gender, Integer age,
+                                  Integer isHead, Integer isCore, Integer sort, List<String> personality) {
+        member.setName(itemName);
+        if (item.getAlias() != null) {
+            member.setAlias(item.getAlias());
+        }
+        if (item.getGender() != null) {
+            member.setGender(gender != null ? gender : item.getGender());
+        }
+        if (item.getGeneration() != null) {
+            member.setGeneration(item.getGeneration());
+        }
+        if (item.getTitle() != null) {
+            member.setTitle(item.getTitle());
+        }
+        if (item.getRoleType() != null) {
+            member.setRoleType(roleType != null ? roleType : item.getRoleType().trim());
+        }
+        if (item.getAge() != null) {
+            member.setAge(age);
+        }
+        if (item.getPersonality() != null) {
+            member.setPersonality(serializePersonality(personality));
+        }
+        if (item.getAppearance() != null) {
+            member.setAppearance(item.getAppearance());
+        }
+        if (item.getBio() != null) {
+            member.setBio(item.getBio());
+        }
+        if (item.getIsHead() != null) {
+            member.setIsHead(isHead);
+        }
+        if (item.getIsCore() != null) {
+            member.setIsCore(isCore);
+        }
+        if (item.getSort() != null) {
+            member.setSort(sort);
+        }
     }
 
     /**

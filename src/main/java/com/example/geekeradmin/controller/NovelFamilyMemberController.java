@@ -7,6 +7,7 @@ import com.example.geekeradmin.dto.MemberQueryDTO;
 import com.example.geekeradmin.dto.MemberSaveDTO;
 import com.example.geekeradmin.service.NovelFamilyMemberService;
 import com.example.geekeradmin.vo.MemberDetailVO;
+import com.example.geekeradmin.vo.MemberExportVO;
 import com.example.geekeradmin.vo.MemberImportResultVO;
 import com.example.geekeradmin.vo.MemberListVO;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -37,6 +38,15 @@ public class NovelFamilyMemberController {
         data.put("pageNum", page.getCurrent());
         data.put("pageSize", page.getSize());
         return Result.success(data);
+    }
+
+    /**
+     * 按筛选条件导出成员（JSON）
+     * 字段与导入项一致，导出后可直接修改内容再导入回写
+     */
+    @GetMapping("/export")
+    public Result<MemberExportVO> export(MemberQueryDTO query) {
+        return Result.success(novelFamilyMemberService.exportMembers(query));
     }
 
     /**

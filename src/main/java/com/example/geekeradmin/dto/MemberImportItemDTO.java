@@ -8,6 +8,8 @@ import lombok.Data;
  */
 @Data
 public class MemberImportItemDTO {
+    /** 可选：成员ID。导出文件回写时用于精确识别已有人物（优先于姓名匹配） */
+    private Long id;
     /** 可选：覆盖顶层导入家族 */
     private Long familyId;
     /** 姓名（必填） */

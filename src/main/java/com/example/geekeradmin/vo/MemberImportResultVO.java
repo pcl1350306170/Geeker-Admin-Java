@@ -15,8 +15,12 @@ public class MemberImportResultVO {
     private boolean ok;
     /** 提交总数 */
     private int total;
-    /** 实际写入数 */
+    /** 实际写入数（新增 + 更新） */
     private int successCount;
+    /** 其中新增的成员数 */
+    private int createdCount;
+    /** 其中更新的成员数 */
+    private int updatedCount;
     /** 新写入成员ID列表 */
     private List<Long> ids = new ArrayList<>();
     /** 逐条错误明细 */
