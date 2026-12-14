@@ -9,8 +9,8 @@ import java.util.List;
  */
 @Data
 public class MemberImportDTO {
-    /** 导入目标家族ID（必填） */
+    /** 默认导入家族ID（可选）：未指定时，每条数据必须自带 familyId */
     private Long familyId;
-    /** 待导入成员列表，可按成员自身 familyId 覆盖目标家族（须与目标家族同小说） */
+    /** 待导入成员列表，可按成员自身 familyId 覆盖默认家族（指定默认家族时须与其同小说） */
     private List<MemberImportItemDTO> members;
 }

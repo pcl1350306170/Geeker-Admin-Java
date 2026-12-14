@@ -28,8 +28,10 @@ public class GraphVO {
         private Integer isHead;
         /** 附加信息（家族：成员数；成员：头衔） */
         private String sub;
-        /** 辈分（仅成员节点，如 G1/G2/G3/G4） */
+        /** 代数（仅成员节点，纯数字字符串，1 起） */
         private String generation;
+        /** 字辈（仅成员节点，如玄字辈） */
+        private String generationName;
         /** 性别（仅成员节点，M/F，用于节点着色：女性暖色、男性冷色） */
         private String gender;
     }

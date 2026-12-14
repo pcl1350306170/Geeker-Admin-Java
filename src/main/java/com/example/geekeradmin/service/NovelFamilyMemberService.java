@@ -95,6 +95,7 @@ public class NovelFamilyMemberService {
             vo.setAlias(m.getAlias());
             vo.setGender(m.getGender());
             vo.setGeneration(m.getGeneration());
+            vo.setGenerationName(m.getGenerationName());
             vo.setTitle(m.getTitle());
             vo.setRoleType(m.getRoleType());
             vo.setAge(m.getAge());
@@ -127,6 +128,7 @@ public class NovelFamilyMemberService {
             item.setAlias(m.getAlias());
             item.setGender(m.getGender());
             item.setGeneration(m.getGeneration());
+            item.setGenerationName(m.getGenerationName());
             item.setTitle(m.getTitle());
             item.setRoleType(m.getRoleType());
             item.setAge(m.getAge());
@@ -156,6 +158,7 @@ public class NovelFamilyMemberService {
         vo.setAlias(member.getAlias());
         vo.setGender(member.getGender());
         vo.setGeneration(member.getGeneration());
+        vo.setGenerationName(member.getGenerationName());
         vo.setTitle(member.getTitle());
         vo.setRoleType(member.getRoleType());
         vo.setAge(member.getAge());
@@ -189,17 +192,21 @@ public class NovelFamilyMemberService {
 
     /**
      * 批量导入成员：先全量校验，任一校验不通过则整批不写库（事务内）。
+     * 顶层家族可选：未指定时要求每条数据自带 familyId，按各自家族归属。
      * 带 id（或家族内同名）的数据视为已有人物，执行更新且只覆盖 JSON 中出现的字段；
      * 其余数据按新增处理，未指定 sort 时自动接当前家族最大排序递增。
      */
     @Transactional(rollbackFor = Exception.class)
     public MemberImportResultVO importMembers(MemberImportDTO dto) {
-        if (dto == null || dto.getFamilyId() == null) {
-            throw new BusinessException("请选择导入目标家族");
+        if (dto == null) {
+            throw new BusinessException("导入数据不能为空");
         }
-        NovelFamily baseFamily = familyMapper.selectById(dto.getFamilyId());
-        if (baseFamily == null || (baseFamily.getDeleted() != null && baseFamily.getDeleted() == 1)) {
-            throw new BusinessException("导入目标家族不存在或已被删除");
+        NovelFamily baseFamily = null;
+        if (dto.getFamilyId() != null) {
+            baseFamily = familyMapper.selectById(dto.getFamilyId());
+            if (baseFamily == null || (baseFamily.getDeleted() != null && baseFamily.getDeleted() == 1)) {
+                throw new BusinessException("导入目标家族不存在或已被删除");
+            }
         }
         List<MemberImportItemDTO> items = dto.getMembers();
         if (items == null || items.isEmpty()) {
@@ -218,7 +225,9 @@ public class NovelFamilyMemberService {
         result.setTotal(items.size());
 
         Map<Long, NovelFamily> familyCache = new HashMap<>();
-        familyCache.put(baseFamily.getId(), baseFamily);
+        if (baseFamily != null) {
+            familyCache.put(baseFamily.getId(), baseFamily);
+        }
         Map<Long, Map<String, NovelFamilyMember>> existingMemberCache = new HashMap<>();
         Map<Long, Set<String>> batchNameCache = new HashMap<>();
         Map<Long, Integer> nextSortCache = new HashMap<>();
@@ -235,16 +244,18 @@ public class NovelFamilyMemberService {
             }
             String itemName = item.getName() == null ? "" : item.getName().trim();
 
-            // 识别已有人物：优先按 id 精确匹配（导出文件回写场景）
+            // 识别已有人物：id 仅在「存在、未删除且同家族」时可信；
+            // 跨库/过期快照导出的 id 可能失效或指向他人，此时丢弃 id，改按姓名兜底或新增
             NovelFamilyMember target = null;
             if (item.getId() != null) {
-                target = memberMapper.selectById(item.getId());
-                if (target == null || (target.getDeleted() != null && target.getDeleted() == 1)) {
-                    result.getErrors().add(new MemberImportResultVO.ErrorItem(no, itemName,
-                            "成员不存在或已被删除（id=" + item.getId() + "）"));
-                    continue;
-                }
-                if (item.getFamilyId() != null && !Objects.equals(item.getFamilyId(), target.getFamilyId())) {
+                NovelFamilyMember byId = memberMapper.selectById(item.getId());
+                boolean alive = byId != null && (byId.getDeleted() == null || byId.getDeleted() == 0);
+                boolean sameFamily = byId != null
+                        && (item.getFamilyId() == null || Objects.equals(item.getFamilyId(), byId.getFamilyId()));
+                if (alive && sameFamily) {
+                    target = byId;
+                } else if (alive && StringUtils.hasText(itemName) && itemName.equals(byId.getName())) {
+                    // id 指向的确实是同一个人，但家族变了：系统不支持通过导入移动成员
                     result.getErrors().add(new MemberImportResultVO.ErrorItem(no, itemName,
                             "家族与成员当前所属家族不一致，导入不支持移动成员"));
                     continue;
@@ -252,22 +263,28 @@ public class NovelFamilyMemberService {
             }
 
             Long familyId = target != null ? target.getFamilyId()
-                    : (item.getFamilyId() != null ? item.getFamilyId() : baseFamily.getId());
+                    : (item.getFamilyId() != null ? item.getFamilyId()
+                    : (baseFamily != null ? baseFamily.getId() : null));
+            if (familyId == null) {
+                result.getErrors().add(new MemberImportResultVO.ErrorItem(no, itemName,
+                        "缺少家族ID：未选择默认导入家族时，每条数据必须提供 familyId"));
+                continue;
+            }
             NovelFamily family = loadFamilyForImport(familyId, familyCache);
             if (family == null) {
                 result.getErrors().add(new MemberImportResultVO.ErrorItem(no, itemName, "家族不存在或已被删除"));
                 continue;
             }
-            if (!Objects.equals(family.getNovelId(), baseFamily.getNovelId())) {
+            if (baseFamily != null && !Objects.equals(family.getNovelId(), baseFamily.getNovelId())) {
                 result.getErrors().add(new MemberImportResultVO.ErrorItem(no, itemName,
-                        "不能跨小说导入，成员所属家族须与所选家族同属一部小说"));
+                        "不能跨小说导入，成员所属家族须与默认导入家族同属一部小说"));
                 continue;
             }
 
             Map<String, NovelFamilyMember> existingMembers =
                     existingMemberCache.computeIfAbsent(familyId, this::loadExistingMemberMap);
-            // 姓名兜底：未给 id 时，家族内同名成员视为已有人物
-            if (target == null && item.getId() == null && StringUtils.hasText(itemName)) {
+            // 姓名兜底：id 缺失或不可信时，家族内同名成员视为已有人物
+            if (target == null && StringUtils.hasText(itemName)) {
                 target = existingMembers.get(itemName);
             }
             if (target != null && !touchedIds.add(target.getId())) {
@@ -283,7 +300,17 @@ public class NovelFamilyMemberService {
                 itemErrors.add("姓名长度不能超过 100 个字符");
             }
             checkLength(item.getAlias(), 200, "字/号/别称", itemErrors);
+            // 代数归一化：兼容 G3 / 第三代 / 3；无数字的写法视为字辈（兼容旧导入文件）
+            String rawGeneration = item.getGeneration() == null ? null : item.getGeneration().trim();
+            String generation = normalizeGeneration(rawGeneration);
+            String generationName = item.getGenerationName() == null ? null : item.getGenerationName().trim();
+            if (!StringUtils.hasText(generation) && StringUtils.hasText(rawGeneration)
+                    && !StringUtils.hasText(generationName)) {
+                generationName = rawGeneration;
+                item.setGenerationName(generationName);
+            }
             checkLength(item.getGeneration(), 50, "辈分", itemErrors);
+            checkLength(generationName, 50, "字辈", itemErrors);
             checkLength(item.getTitle(), 100, "身份/头衔", itemErrors);
             checkLength(item.getAppearance(), 1000, "外貌描述", itemErrors);
             checkLength(item.getBio(), 20000, "人物小传", itemErrors);
@@ -342,7 +369,8 @@ public class NovelFamilyMemberService {
             if (target != null) {
                 // 更新：只覆盖 JSON 中出现的字段
                 String oldName = target.getName() == null ? "" : target.getName().trim();
-                applyImportPatch(target, item, itemName, roleType, gender, age, isHead, isCore, sort, personality);
+                applyImportPatch(target, item, itemName, roleType, gender, age, isHead, isCore, sort, personality,
+                        generation, generationName);
                 target.setUpdatedBy(getCurrentUsername());
                 target.setUpdatedAt(LocalDateTime.now());
                 pendingUpdates.add(target);
@@ -360,7 +388,8 @@ public class NovelFamilyMemberService {
                 saveDTO.setName(itemName);
                 saveDTO.setAlias(item.getAlias());
                 saveDTO.setGender(gender);
-                saveDTO.setGeneration(item.getGeneration());
+                saveDTO.setGeneration(generation);
+                saveDTO.setGenerationName(generationName);
                 saveDTO.setTitle(item.getTitle());
                 saveDTO.setRoleType(roleType);
                 saveDTO.setAge(age);
@@ -476,7 +505,11 @@ public class NovelFamilyMemberService {
             wrapper.eq(NovelFamilyMember::getNovelId, query.getNovelId());
         }
         if (StringUtils.hasText(query.getGeneration())) {
-            wrapper.eq(NovelFamilyMember::getGeneration, query.getGeneration());
+            // 兼容 G3 / 第三代 等旧写法，统一按数字代数筛选
+            String generation = normalizeGeneration(query.getGeneration());
+            if (StringUtils.hasText(generation)) {
+                wrapper.eq(NovelFamilyMember::getGeneration, generation);
+            }
         }
         if (StringUtils.hasText(query.getRoleType())) {
             wrapper.eq(NovelFamilyMember::getRoleType, query.getRoleType());
@@ -509,7 +542,8 @@ public class NovelFamilyMemberService {
      */
     private void applyImportPatch(NovelFamilyMember member, MemberImportItemDTO item, String itemName,
                                   String roleType, String gender, Integer age,
-                                  Integer isHead, Integer isCore, Integer sort, List<String> personality) {
+                                  Integer isHead, Integer isCore, Integer sort, List<String> personality,
+                                  String generation, String generationName) {
         member.setName(itemName);
         if (item.getAlias() != null) {
             member.setAlias(item.getAlias());
@@ -518,7 +552,10 @@ public class NovelFamilyMemberService {
             member.setGender(gender != null ? gender : item.getGender());
         }
         if (item.getGeneration() != null) {
-            member.setGeneration(item.getGeneration());
+            member.setGeneration(generation);
+        }
+        if (item.getGenerationName() != null) {
+            member.setGenerationName(generationName);
         }
         if (item.getTitle() != null) {
             member.setTitle(item.getTitle());
@@ -566,6 +603,16 @@ public class NovelFamilyMemberService {
         if (value != null && value.length() > max) {
             errors.add(field + "长度不能超过 " + max + " 个字符");
         }
+    }
+
+    /**
+     * 代数归一化：提取数字（兼容 G3 / 第三代 / 3）；null 返回 null，无数字返回空串
+     */
+    private String normalizeGeneration(String value) {
+        if (value == null) {
+            return null;
+        }
+        return value.replaceAll("\\D+", "");
     }
 
     /**
@@ -689,6 +736,9 @@ public class NovelFamilyMemberService {
         if (!StringUtils.hasText(dto.getName())) {
             throw new BusinessException("成员姓名不能为空");
         }
+        if (dto.getGenerationName() != null && dto.getGenerationName().trim().length() > 50) {
+            throw new BusinessException("字辈长度不能超过 50 个字符");
+        }
     }
 
     private void applySaveDTO(NovelFamilyMember member, MemberSaveDTO dto) {
@@ -705,7 +755,8 @@ public class NovelFamilyMemberService {
         // 性别统一为 M/F/未知，兼容历史中文值
         String normalizedGender = normalizeGender(dto.getGender());
         member.setGender(normalizedGender != null ? normalizedGender : dto.getGender());
-        member.setGeneration(dto.getGeneration());
+        member.setGeneration(normalizeGeneration(dto.getGeneration()));
+        member.setGenerationName(dto.getGenerationName() == null ? null : dto.getGenerationName().trim());
         member.setTitle(dto.getTitle());
         member.setRoleType(dto.getRoleType());
         member.setAge(dto.getAge());

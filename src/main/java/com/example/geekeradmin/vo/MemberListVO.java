@@ -19,7 +19,10 @@ public class MemberListVO {
     private String name;
     private String alias;
     private String gender;
+    /** 代数（纯数字字符串，1 = 第一代始祖） */
     private String generation;
+    /** 字辈（辈分称谓，如玄字辈） */
+    private String generationName;
     private String title;
     private String roleType;
     private Integer age;

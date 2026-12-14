@@ -19,8 +19,10 @@ public class MemberSaveDTO {
     private String alias;
     /** 性别 */
     private String gender;
-    /** 辈分 */
+    /** 代数（辈分，纯数字字符串，1 = 第一代始祖） */
     private String generation;
+    /** 字辈（辈分称谓，如玄字辈） */
+    private String generationName;
     /** 身份/头衔 */
     private String title;
     /** 角色定位（字典 novel_member_role） */

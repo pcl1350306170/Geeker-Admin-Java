@@ -10,7 +10,7 @@ import lombok.Data;
 public class MemberImportItemDTO {
     /** 可选：成员ID。导出文件回写时用于精确识别已有人物（优先于姓名匹配） */
     private Long id;
-    /** 可选：覆盖顶层导入家族 */
+    /** 所属家族ID：未指定默认导入家族时必填；指定默认家族时可覆盖之 */
     private Long familyId;
     /** 姓名（必填） */
     private String name;
@@ -18,8 +18,10 @@ public class MemberImportItemDTO {
     private String alias;
     /** 性别 */
     private String gender;
-    /** 辈分 */
+    /** 代数（辈分），兼容 G3 / 第三代 / 3 等写法，入库归一化为纯数字 */
     private String generation;
+    /** 字辈（辈分称谓，如玄字辈） */
+    private String generationName;
     /** 身份/头衔 */
     private String title;
     /** 角色定位（字典 novel_member_role） */
